@@ -15,6 +15,8 @@ const SOURCE_TABS = [
   // Orders pushed in from the qb.focasedu.com storefront. Named after the site,
   // not the product, because that store sells several products.
   { key: 'market', label: 'Market' },
+  // Orders from the React kit store (kit.focasedu.com) that replaced Shopify.
+  { key: 'kitstore', label: 'Kit Store' },
   { key: 'shipto', label: 'Delivery' },
 ]
 

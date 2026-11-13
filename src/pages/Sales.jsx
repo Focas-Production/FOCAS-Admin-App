@@ -116,6 +116,7 @@ export default function Sales() {
             <option value="combo">Combo</option>
             <option value="custom">Custom (Razorpay)</option>
             <option value="market">Market</option>
+            <option value="kitstore">Kit Store</option>
             <option value="access">Access (granted)</option>
           </select>
         </div>
