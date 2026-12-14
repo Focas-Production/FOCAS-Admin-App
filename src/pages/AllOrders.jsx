@@ -20,7 +20,7 @@ const SOURCE_TABS = [
   { key: 'shipto', label: 'Delivery' },
 ]
 
-const emptyFilters = { orderId: '', phone: '', dateFrom: '', dateTo: '', fulfillmentStatus: '', awbStatus: '', scheduled: '' }
+const emptyFilters = { orderId: '', name: '', phone: '', dateFrom: '', dateTo: '', fulfillmentStatus: '', awbStatus: '', scheduled: '' }
 
 function fmt(date) {
   if (!date) return '—'
@@ -1050,6 +1050,7 @@ export default function AllOrders() {
       if (src && src !== 'shipto') params.set('source', src)
       if (src === 'shipto')        params.set('hasPhysicalItem', 'true')
       if (f.orderId)             params.set('orderId', f.orderId)
+      if (f.name)                params.set('name', f.name)
       if (f.phone)               params.set('phone', f.phone)
       if (f.dateFrom)            params.set('dateFrom', f.dateFrom)
       if (f.dateTo)              params.set('dateTo', f.dateTo)
@@ -1169,7 +1170,7 @@ export default function AllOrders() {
     }
   }
 
-  const hasFilter = filters.orderId || filters.phone || filters.dateFrom || filters.dateTo || filters.fulfillmentStatus || filters.awbStatus || filters.scheduled
+  const hasFilter = filters.orderId || filters.name || filters.phone || filters.dateFrom || filters.dateTo || filters.fulfillmentStatus || filters.awbStatus || filters.scheduled
 
   async function handleExport() {
     setExporting(true)
@@ -1178,6 +1179,7 @@ export default function AllOrders() {
       if (sourceTab && sourceTab !== 'shipto') params.set('source', sourceTab)
       if (sourceTab === 'shipto')              params.set('hasPhysicalItem', 'true')
       if (filters.orderId)           params.set('orderId', filters.orderId)
+      if (filters.name)              params.set('name', filters.name)
       if (filters.phone)             params.set('phone', filters.phone)
       if (filters.dateFrom)          params.set('dateFrom', filters.dateFrom)
       if (filters.dateTo)            params.set('dateTo', filters.dateTo)
@@ -1373,6 +1375,13 @@ export default function AllOrders() {
             placeholder="Order ID"
             value={filters.orderId}
             onChange={(e) => handleFilterChange('orderId', e.target.value)}
+            className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm w-36 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <input
+            type="text"
+            placeholder="Customer name"
+            value={filters.name}
+            onChange={(e) => handleFilterChange('name', e.target.value)}
             className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm w-36 focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
           <input
