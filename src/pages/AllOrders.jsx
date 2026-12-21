@@ -34,6 +34,23 @@ function fmtAmount(items) {
 
 const rupees = (n) => `₹${(n || 0).toLocaleString('en-IN')}`
 
+// Split a balance into `count` equal whole-rupee parts, the last part taking the
+// remainder — mirrors the server's calcEmiAmounts so the preview is exact.
+function splitParts(total, count) {
+  if (!(count >= 1) || !(total >= 1)) return []
+  const base = Math.floor(total / count)
+  const arr  = Array(count).fill(base)
+  arr[count - 1] += total - base * count
+  return arr
+}
+const MAX_LATER_PARTS = 5   // 1 paid now + up to 5 later = 6 parts (server limit)
+
+// "21 Jan 2027" — the date `days` after today (instalment due-date preview;
+// Accounts counts every part 30 days apart from the date of sale).
+function dayAfter(days) {
+  return new Date(Date.now() + days * 86_400_000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+}
+
 // Mirrors the server rule: total refunds on an order can never exceed what was paid.
 function refundableOf(order) {
   const gross    = (order?.items   || []).reduce((s, i) => s + (Number(i.amount) || 0), 0)
@@ -110,10 +127,151 @@ function PreviousParcels({ shipments }) {
   )
 }
 
+// ─── Record the next part of a manual instalment payment ────────────────────
+// Amount (prefilled with the planned part, editable) + screenshot(s). A different
+// amount re-splits what's left over the remaining parts; the server checks it all.
+function RecordPartForm({ emi, onDone, onCancel }) {
+  const next = emi.next_part
+  const [amount, setAmount] = useState(next ? String(next.amount) : '')
+  const [proofs, setProofs] = useState([])   // { id, name, previewUrl, key, status, error }
+  const [saving, setSaving] = useState(false)
+  const [error, setError]   = useState('')
+  const fileRef = useRef(null)
+  const uploading = proofs.some((p) => p.status === 'uploading')
+
+  const amt     = Math.round(Number(amount)) || 0
+  const left    = emi.pending - amt
+  const isLast  = !!next?.is_last
+  const laterN  = Math.max(0, emi.emi_total - emi.emi_paid - 1)   // open parts after this one
+  const laterSplit = left > 0 && laterN > 0 && left >= laterN ? splitParts(left, laterN) : []
+
+  async function handleFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'))
+    if (!files.length) return
+    setError('')
+    const big = files.find((f) => f.size > 10 * 1024 * 1024)
+    if (big) { setError(`${big.name}: image must be under 10MB`); return }
+    const entries = files.map((f) => ({
+      id: (crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`),
+      name: f.name, previewUrl: URL.createObjectURL(f), key: null, status: 'uploading', error: '',
+    }))
+    setProofs((prev) => [...prev, ...entries])
+    try {
+      const { data } = await api.post('/admin/uploads/presign', {
+        prefix: 'payment-proofs',
+        files: files.map((f) => ({ name: f.name, contentType: f.type, size: f.size })),
+      })
+      await Promise.all((data.uploads || []).map(async (u, i) => {
+        const entry = entries[i]
+        try {
+          const put = await fetch(u.uploadUrl, { method: 'PUT', body: files[i], headers: { 'Content-Type': files[i].type } })
+          if (!put.ok) throw new Error('upload failed')
+          setProofs((prev) => prev.map((p) => (p.id === entry.id ? { ...p, key: u.key, status: 'done' } : p)))
+        } catch {
+          setProofs((prev) => prev.map((p) => (p.id === entry.id ? { ...p, status: 'error', error: 'Upload failed' } : p)))
+        }
+      }))
+    } catch (err) {
+      const msg = err.response?.data?.error || 'Upload failed'
+      const ids = new Set(entries.map((e) => e.id))
+      setProofs((prev) => prev.map((p) => (ids.has(p.id) ? { ...p, status: 'error', error: msg } : p)))
+    }
+  }
+
+  function removeProof(id) {
+    setProofs((prev) => {
+      const t = prev.find((p) => p.id === id)
+      if (t?.previewUrl) URL.revokeObjectURL(t.previewUrl)
+      return prev.filter((p) => p.id !== id)
+    })
+  }
+
+  async function submit() {
+    setError('')
+    if (!Number.isInteger(Number(amount)) || amt < 1) return setError('Enter the amount received (whole rupees)')
+    if (amt > emi.pending) return setError(`Only ${rupees(emi.pending)} is left to pay`)
+    if (isLast && amt !== emi.pending) return setError(`This is the last part — it must be the full balance ${rupees(emi.pending)}`)
+    if (left > 0 && left < laterN) return setError(`${rupees(left)} left can't be split into ${laterN} more parts`)
+    if (uploading) return setError('Please wait for images to finish uploading')
+    const done = proofs.filter((p) => p.status === 'done' && p.key)
+    if (!done.length) return setError('Upload at least one payment proof image')
+    setSaving(true)
+    try {
+      await api.post(`/payment/${emi.payment_id}/manual-instalment`, {
+        amount: amt,
+        part:   next?.emi_index,
+        paymentProofs: done.map((p) => ({ key: p.key, name: p.name })),
+      })
+      proofs.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl))
+      onDone()
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to record the payment')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-4 space-y-3">
+      <h3 className="text-sm font-semibold text-emerald-800">
+        Record payment — part {next?.emi_index ?? emi.emi_paid + 1} of {emi.emi_total}
+      </h3>
+      <div>
+        <label className="block text-xs font-medium text-gray-600 mb-1">Amount received (₹) <span className="text-red-500">*</span></label>
+        <input type="number" min="1" step="1" value={amount} onChange={(e) => setAmount(e.target.value)}
+          className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400 bg-white" />
+        <div className="text-[11px] text-gray-500 mt-1 space-y-0.5">
+          {next && <p>Planned for this part: {rupees(next.amount)} · Balance: {rupees(emi.pending)}</p>}
+          {amt >= 1 && amt <= emi.pending && (
+            left === 0
+              ? <p className="text-emerald-700 font-medium">This clears the balance — the order becomes fully paid.</p>
+              : laterSplit.length > 0 && <p>Left after this: {rupees(left)} → {laterSplit.map(rupees).join(' + ')}</p>
+          )}
+        </div>
+      </div>
+
+      <div>
+        <label className="block text-xs font-medium text-gray-600 mb-1">Payment Proof <span className="text-red-500">*</span></label>
+        <input ref={fileRef} type="file" accept="image/*" multiple className="hidden"
+          onChange={(e) => { handleFiles(e.target.files); e.target.value = '' }} />
+        {proofs.length > 0 && (
+          <div className="grid grid-cols-4 gap-2 mb-2">
+            {proofs.map((p) => (
+              <div key={p.id} className="relative aspect-square rounded-lg overflow-hidden border border-gray-200">
+                <img src={p.previewUrl} alt={p.name} className="w-full h-full object-cover" />
+                {p.status === 'uploading' && <div className="absolute inset-0 bg-black/40 flex items-center justify-center text-[10px] text-white">Uploading…</div>}
+                {p.status === 'error' && <div className="absolute inset-0 bg-red-600/60 flex items-center justify-center text-[10px] text-white px-1 text-center">{p.error || 'Failed'}</div>}
+                {p.status === 'done' && <span className="absolute bottom-1 right-1 bg-green-500 text-white rounded-full w-4 h-4 flex items-center justify-center text-[10px]">✓</span>}
+                <button type="button" onClick={() => removeProof(p.id)} aria-label="Remove"
+                  className="absolute top-1 right-1 bg-black/60 hover:bg-black/80 text-white rounded-full w-5 h-5 flex items-center justify-center text-xs leading-none">×</button>
+              </div>
+            ))}
+          </div>
+        )}
+        <button type="button" onClick={() => fileRef.current?.click()}
+          className="w-full border-2 border-dashed border-gray-300 rounded-lg py-2.5 text-sm text-gray-500 hover:border-emerald-400 hover:text-emerald-700 bg-white">
+          + Add screenshot(s)
+        </button>
+      </div>
+
+      {error && <p className="text-xs text-red-600">{error}</p>}
+      <div className="flex gap-2">
+        <button type="button" onClick={onCancel} className="flex-1 py-2 rounded-lg border border-gray-300 text-gray-600 text-sm hover:bg-white">Cancel</button>
+        <button type="button" onClick={submit} disabled={saving || uploading}
+          className="flex-1 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 disabled:opacity-50">
+          {saving ? 'Saving…' : uploading ? 'Uploading…' : 'Save payment'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 // ─── Order Detail Drawer ─────────────────────────────────────────────────────
 
-function OrderDrawer({ orderId, onClose }) {
+function OrderDrawer({ orderId, onClose, onChanged }) {
   const [order, setOrder]   = useState(null)
+  const [showPart, setShowPart] = useState(false)   // "Record payment" form open
+  const [partDone, setPartDone] = useState('')      // confirmation after saving a part
   const [loading, setLoading] = useState(true)
   const [notes, setNotes]   = useState('')
   const [saving, setSaving] = useState(false)
@@ -142,6 +300,21 @@ function OrderDrawer({ orderId, onClose }) {
       .catch(console.error)
       .finally(() => setLoading(false))
   }, [orderId])
+
+  async function afterPart() {
+    setShowPart(false)
+    try {
+      const { data } = await api.get(`/admin/purchases/${orderId}`)
+      setOrder(data.purchase)
+      const e = data.purchase.emi
+      setPartDone(e && e.pending > 0
+        ? `Payment saved — ${rupees(e.paid)} paid, ${rupees(e.pending)} still due.`
+        : 'Payment saved — the order is now fully paid.')
+    } catch (err) {
+      console.error(err)
+    }
+    onChanged?.()   // refresh the list's paid / due amounts
+  }
 
   async function afterReship(result) {
     setShowReship(null)
@@ -341,6 +514,18 @@ function OrderDrawer({ orderId, onClose }) {
                   </>
                 )}
               </div>
+              {partDone && <p className="mt-2 text-xs font-medium text-emerald-700">{partDone}</p>}
+              {/* Manual payment in instalments: record the next part by hand */}
+              {order.emi?.manual && order.emi.pending > 0 && !order.refunds?.length && (
+                showPart ? (
+                  <RecordPartForm emi={order.emi} onDone={afterPart} onCancel={() => setShowPart(false)} />
+                ) : (
+                  <button type="button" onClick={() => { setShowPart(true); setPartDone('') }}
+                    className="mt-3 w-full py-2 rounded-lg border border-emerald-500 text-emerald-700 text-sm font-medium hover:bg-emerald-50">
+                    + Record next payment ({rupees(order.emi.next_part?.amount || order.emi.pending)} planned)
+                  </button>
+                )
+              )}
             </section>
 
             {/* Payment Proof (GPay / offline) */}
@@ -351,7 +536,12 @@ function OrderDrawer({ orderId, onClose }) {
                 </h3>
                 {order.paymentProofs?.length > 0 ? (
                   <div className="grid grid-cols-2 gap-2">
-                    {order.paymentProofs.map((p, i) => <ProofImage key={p.key || i} proofKey={p.key} name={p.name} />)}
+                    {order.paymentProofs.map((p, i) => (
+                      <div key={p.key || i}>
+                        <ProofImage proofKey={p.key} name={p.name} />
+                        {p.emi_index != null && <p className="text-[11px] text-gray-500 mt-0.5">Part {p.emi_index}</p>}
+                      </div>
+                    ))}
                   </div>
                 ) : (
                   // Legacy single-URL proof (older manual orders)
@@ -680,6 +870,10 @@ function GpayPaymentModal({ onClose, onSuccess }) {
   const uploading = proofs.some((p) => p.status === 'uploading')
   const [saving, setSaving] = useState(false)
   const [error,  setError]  = useState('')
+  // 'full' = paid in full; 'parts' = paid in instalments (part now, rest later)
+  const [payMode,    setPayMode]    = useState('full')
+  const [paidNow,    setPaidNow]    = useState('')
+  const [laterParts, setLaterParts] = useState(1)
 
   useEffect(() => {
     api.get('/admin/products?limit=1000')
@@ -746,6 +940,10 @@ function GpayPaymentModal({ onClose, onSuccess }) {
   const subtotal = items.reduce((s, i) => s + (Math.round(Number(i.price)) || 0), 0)
   const discAmt  = showDiscount ? Math.max(0, Math.round(Number(discountAmt) || 0)) : 0
   const total    = subtotal - discAmt
+  const inParts  = payMode === 'parts'
+  const nowAmt   = Math.round(Number(paidNow)) || 0
+  const balance  = total - nowAmt
+  const laterSplit = inParts && nowAmt >= 1 && balance >= laterParts ? splitParts(balance, laterParts) : []
 
   async function submit() {
     setError('')
@@ -754,6 +952,11 @@ function GpayPaymentModal({ onClose, onSuccess }) {
     if (!items.length)      return setError('Please select at least one product')
     if (items.some((i) => !(Number(i.price) >= 1))) return setError('Enter a valid price for every product')
     if (discAmt >= subtotal) return setError('Discount must be less than the total')
+    if (inParts) {
+      if (!Number.isInteger(Number(paidNow)) || nowAmt < 1) return setError('Enter the amount paid now (whole rupees)')
+      if (nowAmt >= total) return setError(`Amount paid now must be less than the total ${rupees(total)} — or choose "Full payment"`)
+      if (balance < laterParts) return setError(`${rupees(balance)} can't be split into ${laterParts} parts`)
+    }
     if (uploading) return setError('Please wait for images to finish uploading')
     const doneProofs = proofs.filter((p) => p.status === 'done' && p.key)
     if (!doneProofs.length) return setError('Upload at least one payment proof image')
@@ -770,6 +973,7 @@ function GpayPaymentModal({ onClose, onSuccess }) {
         phone:         form.phone.trim(),
         items:           items.map((i) => ({ product_id: i.product_id, price: Math.round(Number(i.price)) })),
         discount_amount: discAmt > 0 ? discAmt : undefined,
+        instalment_plan: inParts ? { paid_now: nowAmt, remaining_parts: laterParts } : undefined,
         paymentProofs: doneProofs.map((p) => ({ key: p.key, name: p.name })),
         notes:         form.notes.trim() || undefined,
         hasDelivery:   form.hasDelivery,
@@ -889,7 +1093,7 @@ function GpayPaymentModal({ onClose, onSuccess }) {
                 )}
                 <div className="px-3 py-2 flex items-center justify-between border-t border-gray-200">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-gray-700">Amount paid</span>
+                    <span className="text-sm font-semibold text-gray-700">{inParts ? 'Order total' : 'Amount paid'}</span>
                     <button
                       type="button"
                       onClick={() => { setShowDiscount((v) => !v); if (showDiscount) setDiscountAmt('') }}
@@ -908,10 +1112,63 @@ function GpayPaymentModal({ onClose, onSuccess }) {
             </div>
           )}
 
+          {items.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-gray-600 mb-1">Payment</label>
+              <div className="grid grid-cols-2 gap-2">
+                {[['full', 'Full payment'], ['parts', 'Instalments']].map(([val, label]) => (
+                  <button key={val} type="button" onClick={() => setPayMode(val)}
+                    className={`py-2 rounded-lg border text-sm font-medium transition-colors ${
+                      payMode === val ? 'bg-blue-600 border-blue-600 text-white' : 'border-gray-300 text-gray-600 hover:border-blue-400'
+                    }`}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {inParts && (
+                <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/60 p-3 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-600 mb-1">Paid now (₹) <span className="text-red-500">*</span></label>
+                      <input type="number" min="1" step="1" value={paidNow} onChange={(e) => setPaidNow(e.target.value)}
+                        placeholder="e.g. 22500" className={inputCls} />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-600 mb-1">Balance in</label>
+                      <select value={laterParts} onChange={(e) => setLaterParts(Number(e.target.value))} className={inputCls}>
+                        {Array.from({ length: MAX_LATER_PARTS }, (_, i) => i + 1).map((n) => (
+                          <option key={n} value={n}>{n} more part{n > 1 ? 's' : ''}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {nowAmt >= 1 && nowAmt < total ? (
+                    <div className="text-xs text-gray-600 space-y-0.5">
+                      <div className="flex justify-between"><span>Part 1 — paid today</span><span className="font-semibold text-emerald-700">{rupees(nowAmt)}</span></div>
+                      {laterSplit.map((a, i) => (
+                        <div key={i} className="flex justify-between">
+                          <span>Part {i + 2} — due {dayAfter(30 * (i + 1))}</span>
+                          <span className="font-semibold text-gray-800">{rupees(a)}</span>
+                        </div>
+                      ))}
+                      <div className="flex justify-between border-t border-indigo-200 pt-1 mt-1">
+                        <span className="font-medium">Balance due</span><span className="font-bold text-red-600">{rupees(balance)}</span>
+                      </div>
+                      <p className="text-[11px] text-gray-500 pt-1">Record each later part from this order's details when the student pays.</p>
+                    </div>
+                  ) : nowAmt >= total && total > 0 ? (
+                    <p className="text-xs text-red-600">Paid now must be less than the total — or choose "Full payment".</p>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-medium text-gray-600 mb-1">
               Payment Proof <span className="text-red-500">*</span>
-              <span className="text-gray-400 font-normal"> (upload screenshot(s))</span>
+              <span className="text-gray-400 font-normal"> (upload screenshot(s){inParts ? ' of the amount paid now' : ''})</span>
             </label>
 
             <input
@@ -1785,7 +2042,13 @@ export default function AllOrders() {
       )}
 
       {/* Order detail drawer */}
-      {selectedId && <OrderDrawer orderId={selectedId} onClose={() => setSelectedId(null)} />}
+      {selectedId && (
+        <OrderDrawer
+          orderId={selectedId}
+          onClose={() => setSelectedId(null)}
+          onChanged={() => load(pagination.page, filters, sourceTab, limit)}
+        />
+      )}
 
       {/* Record GPay payment modal */}
       {showGpay && (

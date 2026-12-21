@@ -74,8 +74,10 @@ function exportReceivablesCsv(rows, upiId, filters) {
     r.due_date ? fmtDay(r.due_date) : '',
     dueInWords(r.due_date),
     r.outstanding || 0,
-    r.pay_link ? r.pay_link.url : r.manual ? (upiId || '') : 'No open link',
-    r.pay_link ? `EMI ${r.pay_link.emi_index} link - ${r.pay_link.amount}` : r.manual && upiId ? 'UPI' : '',
+    r.pay_link ? r.pay_link.url : (r.manual || r.pay_upi) ? (upiId || '') : 'No open link',
+    r.pay_link ? `EMI ${r.pay_link.emi_index} link - ${r.pay_link.amount}`
+      : r.pay_upi && r.next_part ? `Part ${r.next_part.emi_index} UPI - ${r.next_part.amount}`
+      : r.manual && upiId ? 'UPI' : '',
     r.status === 'overdue' ? 'Overdue' : 'Due',
     r.remarks || '',
   ])
@@ -776,11 +778,13 @@ function StatusSelect({ row, onSave }) {
 }
 
 // ── Where the customer pays the next EMI ────────────────────────────────────
-// Razorpay rows: the next unpaid EMI link (never the UPI ID). Manual rows: the
-// UPI ID from the server's PAYMENT_UPI_ID setting.
+// Razorpay rows: the next unpaid EMI link (never the UPI ID). Manual rows and
+// manual payments taken in instalments (pay_upi): the UPI ID from the server's
+// PAYMENT_UPI_ID setting.
 function PayCell({ row, upiId }) {
   const link = row.pay_link
-  if (!row.manual && !link) {
+  const part = row.pay_upi ? row.next_part : null
+  if (!row.manual && !row.pay_upi && !link) {
     return (
       <span className="text-xs text-amber-600" title="No unpaid Razorpay link is open for this order — check it in Payment Links">
         No open link
@@ -807,7 +811,7 @@ function PayCell({ row, upiId }) {
           <span className="text-xs font-medium text-gray-700">{upiId}</span>
           <CopyButton text={upiId} title="Copy UPI ID" />
         </div>
-        <p className="text-[11px] text-gray-400 mt-0.5">UPI</p>
+        <p className="text-[11px] text-gray-400 mt-0.5">UPI{part ? ` · part ${part.emi_index} · ${fmt(part.amount)}` : ''}</p>
       </div>
     )
   }
