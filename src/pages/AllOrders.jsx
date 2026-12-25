@@ -4,6 +4,7 @@ import StatusBadge from '../components/StatusBadge'
 import Pagination from '../components/Pagination'
 import ShipmentTracking from '../components/ShipmentTracking'
 import ReshipModal from '../components/ReshipModal'
+import ProductFilter from '../components/ProductFilter'
 
 const SOURCE_TABS = [
   { key: '', label: 'All' },
@@ -20,7 +21,21 @@ const SOURCE_TABS = [
   { key: 'shipto', label: 'Delivery' },
 ]
 
-const emptyFilters = { orderId: '', name: '', phone: '', dateFrom: '', dateTo: '', fulfillmentStatus: '', awbStatus: '', scheduled: '' }
+const emptyFilters = { orderId: '', name: '', phone: '', dateFrom: '', dateTo: '', fulfillmentStatus: '', awbStatus: '', scheduled: '', paymentPending: '', product: null }
+
+// The page's filters as API query params — one place, so the list, the CSV export
+// and the product dropdown's counts can never disagree.
+function orderParams(f, src) {
+  const params = new URLSearchParams()
+  // 'shipto' is a frontend alias — map to hasPhysicalItem filter
+  if (src === 'shipto') params.set('hasPhysicalItem', 'true')
+  else if (src)         params.set('source', src)
+  for (const key of ['orderId', 'name', 'phone', 'dateFrom', 'dateTo', 'fulfillmentStatus', 'awbStatus', 'scheduled', 'paymentPending']) {
+    if (f[key]) params.set(key, f[key])
+  }
+  if (f.product) params.set('productId', f.product._id)
+  return params
+}
 
 function fmt(date) {
   if (!date) return '—'
@@ -1286,6 +1301,7 @@ export default function AllOrders() {
   const [orders, setOrders] = useState([])
   const [pagination, setPagination] = useState({ page: 1, totalPages: 1, total: 0 })
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
   const [filters, setFilters] = useState(emptyFilters)
   const [sourceTab, setSourceTab] = useState('')
   const [limit, setLimit] = useState(20)
@@ -1298,23 +1314,22 @@ export default function AllOrders() {
   const [selectedIds, setSelectedIds] = useState([])   // bulk-select on Delivery tab
   const [bulkLoading, setBulkLoading] = useState(false)
   const debounceRef = useRef(null)
+  const loadSeqRef = useRef(0)   // only the newest request may fill the table
 
   const load = useCallback(async (page = 1, f = filters, src = sourceTab, lim = limit) => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
+    setLoadError(false)
     try {
-      const params = new URLSearchParams({ page, limit: lim })
-      // 'shipto' is a frontend alias — map to hasPhysicalItem filter
-      if (src && src !== 'shipto') params.set('source', src)
-      if (src === 'shipto')        params.set('hasPhysicalItem', 'true')
-      if (f.orderId)             params.set('orderId', f.orderId)
-      if (f.name)                params.set('name', f.name)
-      if (f.phone)               params.set('phone', f.phone)
-      if (f.dateFrom)            params.set('dateFrom', f.dateFrom)
-      if (f.dateTo)              params.set('dateTo', f.dateTo)
-      if (f.fulfillmentStatus)   params.set('fulfillmentStatus', f.fulfillmentStatus)
-      if (f.awbStatus)           params.set('awbStatus', f.awbStatus)
-      if (f.scheduled)           params.set('scheduled', f.scheduled)
+      const params = orderParams(f, src)
+      params.set('page', page)
+      params.set('limit', lim)
       const { data } = await api.get(`/admin/purchases?${params}`)
+      if (seq !== loadSeqRef.current) return   // a newer filter was applied meanwhile
+      // The last row of the last page can leave the filter (e.g. its balance was
+      // just paid) — step back instead of showing an empty page.
+      const { totalPages } = data.pagination
+      if (page > totalPages && totalPages > 0) return load(totalPages, f, src, lim)
       setOrders(data.purchases || [])
       setSelectedIds([])   // selection is per page/tab — reset on any reload
       setPagination({
@@ -1324,8 +1339,14 @@ export default function AllOrders() {
       })
     } catch (err) {
       console.error(err)
+      if (seq !== loadSeqRef.current) return
+      // Never leave the previous filter's orders on screen under the new filter.
+      setOrders([])
+      setSelectedIds([])
+      setPagination({ page: 1, totalPages: 1, total: 0 })
+      setLoadError(true)
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [filters, sourceTab, limit])
 
@@ -1339,6 +1360,7 @@ export default function AllOrders() {
   }
 
   function handleTabChange(src) {
+    clearTimeout(debounceRef.current)   // a pending search would reload the old tab
     setSourceTab(src)
     // Clear delivery-only filters when leaving the Delivery tab
     const f = src !== 'shipto'
@@ -1349,6 +1371,7 @@ export default function AllOrders() {
   }
 
   function handleClear() {
+    clearTimeout(debounceRef.current)
     setFilters(emptyFilters)
     load(1, emptyFilters, sourceTab, limit)
   }
@@ -1427,22 +1450,14 @@ export default function AllOrders() {
     }
   }
 
-  const hasFilter = filters.orderId || filters.name || filters.phone || filters.dateFrom || filters.dateTo || filters.fulfillmentStatus || filters.awbStatus || filters.scheduled
+  const hasFilter = filters.orderId || filters.name || filters.phone || filters.dateFrom || filters.dateTo || filters.fulfillmentStatus || filters.awbStatus || filters.scheduled || filters.paymentPending || filters.product
 
   async function handleExport() {
     setExporting(true)
     try {
-      const params = new URLSearchParams({ page: 1, limit: 10000 })
-      if (sourceTab && sourceTab !== 'shipto') params.set('source', sourceTab)
-      if (sourceTab === 'shipto')              params.set('hasPhysicalItem', 'true')
-      if (filters.orderId)           params.set('orderId', filters.orderId)
-      if (filters.name)              params.set('name', filters.name)
-      if (filters.phone)             params.set('phone', filters.phone)
-      if (filters.dateFrom)          params.set('dateFrom', filters.dateFrom)
-      if (filters.dateTo)            params.set('dateTo', filters.dateTo)
-      if (filters.fulfillmentStatus) params.set('fulfillmentStatus', filters.fulfillmentStatus)
-      if (filters.awbStatus)         params.set('awbStatus', filters.awbStatus)
-      if (filters.scheduled)         params.set('scheduled', filters.scheduled)
+      const params = orderParams(filters, sourceTab)
+      params.set('page', 1)
+      params.set('limit', 10000)
 
       const { data } = await api.get(`/admin/purchases?${params}`)
       const rows = data.purchases || []
@@ -1521,7 +1536,7 @@ export default function AllOrders() {
     }
   }
 
-  const COLS = ['Order ID', 'Customer', 'Source', 'Items', 'Amount', 'Payment', 'Fulfillment', 'Class Scheduled', 'Delivery Status', 'AWB', 'Notes', 'Date', 'Actions']
+  const COLS = ['Date', 'Order ID', 'Customer', 'Source', 'Items', 'Amount', 'Payment', 'Fulfillment', 'Class Scheduled', 'Delivery Status', 'AWB', 'Notes', 'Actions']
 
   // ── Bulk selection (Delivery tab only) ──────────────────────────────────────
   const showSelect = sourceTab === 'shipto'
@@ -1664,6 +1679,24 @@ export default function AllOrders() {
             className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
 
+          {/* Orders that include the picked product, alone or with others */}
+          <ProductFilter
+            value={filters.product}
+            query={orderParams({ ...filters, product: null }, sourceTab).toString()}
+            onChange={(product) => handleFilterChange('product', product)}
+          />
+
+          {/* Instalment orders (payment link or manual) with a balance still due */}
+          <select
+            value={filters.paymentPending}
+            onChange={(e) => handleFilterChange('paymentPending', e.target.value)}
+            title="Payment"
+            className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            <option value="">All Payments</option>
+            <option value="true">Payment Pending</option>
+          </select>
+
           {/* Class scheduling filter — legacy orders (before the feature) match neither option */}
           <select
             value={filters.scheduled}
@@ -1799,6 +1832,13 @@ export default function AllOrders() {
                     ))}
                   </tr>
                 ))
+              ) : loadError ? (
+                <tr>
+                  <td colSpan={colCount} className="px-4 py-8 text-center text-red-600">
+                    Could not load orders.{' '}
+                    <button type="button" onClick={() => load(1, filters, sourceTab, limit)} className="underline">Try again</button>
+                  </td>
+                </tr>
               ) : orders.length === 0 ? (
                 <tr>
                   <td colSpan={colCount} className="px-4 py-8 text-center text-gray-400">No orders found</td>
@@ -1820,6 +1860,7 @@ export default function AllOrders() {
                         />
                       </td>
                     )}
+                    <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">{fmt(o.createdAt)}</td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-700 max-w-[140px] truncate">{o.orderId || '—'}</td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-gray-900 text-xs">{o.customerName || o.userId?.name || '—'}</div>
@@ -1894,7 +1935,6 @@ export default function AllOrders() {
                     <td className="px-4 py-3">
                       <NotesCell orderId={o._id} initial={o.notes} />
                     </td>
-                    <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">{fmt(o.createdAt)}</td>
                     <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center gap-1.5 flex-wrap">
                       {/* Razorpay payment-link order (no address captured at checkout),
